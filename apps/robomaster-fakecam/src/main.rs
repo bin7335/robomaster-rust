@@ -2,11 +2,12 @@
 //!
 //! 로봇과 같은 방식으로 TCP 40921에서 H.264(Annex B) 30fps를 보낸다.
 //! 실제 로봇은 압축을 로봇 안에서 하므로, 여기서도 PC에 부담을 주지 않도록 시작할 때
-//! 2초 분량을 미리 압축해 두고 반복해서 보낸다. 프레임마다 지연 측정용 "보낸 시각"이 붙는다.
+//! 2초 분량을 미리 압축해 두고 반복해서 보낸다. 프레임마다 지연 측정용 "찍은 시각"이 붙는다.
 //!
-//! 사용법: robomaster-fakecam [--port 40921] [--once] [--replay <파일.h264>]
+//! 사용법: robomaster-fakecam [--port 40921] [--once] [--replay <파일.h264>] [--hiccup <ms>]
 //!   --once    시청자 한 명이 끊으면 종료한다(조작 앱이 직접 띄울 때 사용).
 //!   --replay  시험용 무늬 대신 받아 둔 H.264 파일을 반복해서 보낸다.
+//!   --hiccup  약 5.7초마다 이 시간만큼 멈췄다가 밀린 프레임을 한꺼번에 보낸다(무선 끊김 흉내).
 
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod,
@@ -25,17 +26,24 @@ const FPS: u32 = 30;
 /// 반복 재생할 길이. 움직임이 이 주기로 정확히 되풀이되어 이음매가 보이지 않는다.
 const LOOP_FRAMES: u32 = FPS * 2;
 const DEFAULT_PORT: u16 = 40921;
+/// 끊김 흉내를 내는 간격(프레임 수). 반복 길이의 배수가 아니라서, 밀린 묶음 속에서
+/// 기준 화면(IDR)이 놓이는 자리가 매번 달라진다.
+const HICCUP_EVERY: u64 = FPS as u64 * 5 + 20;
 
 fn main() {
     let mut port = DEFAULT_PORT;
     let mut once = false;
     let mut replay = None;
+    let mut hiccup = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" => port = args.next().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT),
             "--once" => once = true,
             "--replay" => replay = args.next(),
+            "--hiccup" => {
+                hiccup = args.next().and_then(|ms| ms.parse().ok()).map(Duration::from_millis)
+            }
             other => eprintln!("알 수 없는 인자: {other}"),
         }
     }
@@ -62,7 +70,9 @@ fn main() {
 
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => println!("시청자 연결 종료 ({} 프레임 전송)", serve(stream, &frames)),
+            Ok(stream) => {
+                println!("시청자 연결 종료 ({} 프레임 전송)", serve(stream, &frames, hiccup))
+            }
             Err(e) => eprintln!("연결 실패: {e}"),
         }
         if once {
@@ -77,20 +87,29 @@ fn fail(message: &str) -> ! {
 }
 
 /// 프레임을 30fps 간격으로 끝없이 보낸다. 보낸 프레임 수를 돌려준다.
-fn serve(mut stream: TcpStream, frames: &[Vec<u8>]) -> u64 {
+///
+/// `hiccup`이 있으면 주기적으로 그만큼 멈춘다. 멈춘 뒤에는 밀린 프레임이 쉬지 않고 나간다.
+fn serve(mut stream: TcpStream, frames: &[Vec<u8>], hiccup: Option<Duration>) -> u64 {
     let _ = stream.set_nodelay(true);
     let frame_time = Duration::from_secs_f64(1.0 / FPS as f64);
     let started = Instant::now();
+    let started_ms = teststamp::now_millis();
     let mut packet = Vec::new();
     let mut sent: u64 = 0;
     for frame in frames.iter().cycle() {
         packet.clear();
-        packet.extend_from_slice(&teststamp::nal(teststamp::now_millis()));
+        // 표식은 보낸 시각이 아니라 찍은 시각이다. 늦게 나가도 찍은 시각은 그대로여서,
+        // 밀린 만큼이 받는 쪽 화면의 지연 수치에 그대로 드러난다.
+        let captured_ms = started_ms + sent * 1000 / FPS as u64;
+        packet.extend_from_slice(&teststamp::nal(captured_ms));
         packet.extend_from_slice(frame);
         if stream.write_all(&packet).is_err() {
             break;
         }
         sent += 1;
+        if let Some(pause) = hiccup.filter(|_| sent.is_multiple_of(HICCUP_EVERY)) {
+            std::thread::sleep(pause);
+        }
         let due = started + frame_time.mul_f64(sent as f64);
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);

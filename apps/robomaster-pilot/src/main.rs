@@ -173,6 +173,13 @@ struct VideoView {
     decode_ms: f32,
     wait_ms: f32,
     sent_to_screen_ms: Option<f32>,
+    connected: bool,
+    /// 연결이 안 되거나 끊긴 이유(영상 스레드가 알려 준다)
+    trouble: Option<Arc<str>>,
+    counters: video::VideoCounters,
+    /// 지난 1초 동안 한꺼번에 도착한 프레임 수의 최댓값. 2 이상이면 영상이 밀려서 온 것이다.
+    backlog: u32,
+    backlog_counting: u32,
     problem: Option<String>,
     _camera: Option<FakeCamera>,
 }
@@ -203,6 +210,11 @@ impl VideoView {
             decode_ms: 0.0,
             wait_ms: 0.0,
             sent_to_screen_ms: None,
+            connected: false,
+            trouble: None,
+            counters: video::VideoCounters::default(),
+            backlog: 0,
+            backlog_counting: 0,
             problem,
             _camera: camera,
         })
@@ -210,7 +222,12 @@ impl VideoView {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        if let Some(frame) = self.receiver.take_frame() {
+        let update = self.receiver.poll();
+        self.connected = update.connected;
+        self.trouble = update.trouble;
+        self.backlog_counting = self.backlog_counting.max(update.counters.peak_batch);
+        self.counters = update.counters;
+        if let Some(frame) = update.frame {
             let first = self.frames_shown == 0;
             self.decode_ms = smooth(first, self.decode_ms, frame.decode_ms);
             let waited = now.duration_since(frame.received).as_secs_f32() * 1000.0;
@@ -233,6 +250,7 @@ impl VideoView {
             self.fps = self.counted as f32 / window;
             self.counted = 0;
             self.counted_since = now;
+            self.backlog = std::mem::take(&mut self.backlog_counting);
         }
     }
 
@@ -240,7 +258,10 @@ impl VideoView {
         hud::VideoHud {
             addr: &self.addr,
             texture: self.texture.as_ref().map(|t| (t.id(), t.size_vec2())),
-            connected: self.receiver.connected(),
+            connected: self.connected,
+            reason: self.trouble.as_deref(),
+            backlog: self.backlog,
+            not_shown: self.counters.not_shown,
             stalled: self.last_frame.is_none_or(|t| t.elapsed() > VIDEO_STALL),
             fps: self.fps,
             decode_ms: self.decode_ms,
@@ -252,8 +273,19 @@ impl VideoView {
 
     fn stats_line(&self) -> String {
         format!(
-            "video frames={} fps={:.1} decode_ms={:.2} wait_ms={:.1} sent_to_screen_ms={:?}",
-            self.frames_shown, self.fps, self.decode_ms, self.wait_ms, self.sent_to_screen_ms
+            "video frames={} fps={:.1} decode_ms={:.2} wait_ms={:.1} sent_to_screen_ms={:?} \
+             backlog={} not_shown={} skipped={} resyncs={} connected={} trouble={:?}",
+            self.frames_shown,
+            self.fps,
+            self.decode_ms,
+            self.wait_ms,
+            self.sent_to_screen_ms,
+            self.backlog,
+            self.counters.not_shown,
+            self.counters.skipped,
+            self.counters.resyncs,
+            self.connected,
+            self.trouble.as_deref(),
         )
     }
 }

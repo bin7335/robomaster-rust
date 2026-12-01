@@ -7,6 +7,13 @@
 
 const START_CODE: [u8; 3] = [0, 0, 1];
 
+/// NAL 하나가 이보다 커지면 영상이 아닌 것을 받고 있다고 보고 버린다.
+/// (720p 기준 화면 한 장이 보통 0.2MB 아래다.) 한도가 없으면 포트를 잘못 잡았을 때
+/// 받은 것이 끝없이 쌓인다.
+pub const MAX_NAL_BYTES: usize = 4 * 1024 * 1024;
+/// 프레임 하나로 묶는 데이터의 한도.
+pub const MAX_UNIT_BYTES: usize = 8 * 1024 * 1024;
+
 fn find_start_code(buf: &[u8], from: usize) -> Option<usize> {
     buf.get(from..)?
         .windows(START_CODE.len())
@@ -31,6 +38,8 @@ pub struct NalSplitter {
     scanned: usize,
     /// 시작 코드를 찾느라 버린 바이트 수(0은 제외)
     dropped: u64,
+    /// 한도를 넘어 통째로 버린 횟수
+    overflows: u64,
 }
 
 impl NalSplitter {
@@ -65,6 +74,14 @@ impl NalSplitter {
                     self.scanned = START_CODE.len();
                 }
                 None => {
+                    if self.buf.len() > MAX_NAL_BYTES {
+                        // 끝이 나오지 않는 NAL: 버리고 다음 시작 코드부터 다시 맞춘다.
+                        self.overflows += 1;
+                        self.buf.clear();
+                        self.synced = false;
+                        self.scanned = 0;
+                        return;
+                    }
                     self.scanned = self.buf.len();
                     return;
                 }
@@ -86,6 +103,16 @@ impl NalSplitter {
     /// 너무 일찍 내보냈다는 뜻이다.
     pub fn dropped_bytes(&self) -> u64 {
         self.dropped
+    }
+
+    /// 크기 한도를 넘어 받던 것을 통째로 버린 횟수. 늘어난다면 영상이 아닌 것을 받고 있다.
+    pub fn overflows(&self) -> u64 {
+        self.overflows
+    }
+
+    /// 지금 쥐고 있는 바이트 수.
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.len()
     }
 
     /// 데이터가 끊겼을 때 호출한다. 받고 있던 마지막 NAL을 완성된 것으로 보고 내보낸다.
@@ -114,6 +141,8 @@ pub struct AccessUnitAssembler {
     unit: Vec<u8>,
     /// 묶는 중인 프레임에 그림 데이터(슬라이스)가 들어 있는지
     has_picture: bool,
+    /// 한도를 넘어 통째로 버린 횟수
+    overflows: u64,
 }
 
 impl AccessUnitAssembler {
@@ -125,6 +154,12 @@ impl AccessUnitAssembler {
     pub fn push_nal(&mut self, nal: &[u8]) -> Option<Vec<u8>> {
         let kind = nal_type(nal)?;
         let finished = self.take_if_followed_by(nal);
+        if self.unit.len() + nal.len() > MAX_UNIT_BYTES {
+            // 프레임이 끝나지 않고 계속 커진다: 버리고 다음 프레임부터 다시 묶는다.
+            self.overflows += 1;
+            self.unit.clear();
+            self.has_picture = false;
+        }
         self.unit.extend_from_slice(nal);
         self.has_picture |= (1..=5).contains(&kind);
         finished
@@ -147,6 +182,16 @@ impl AccessUnitAssembler {
         }
     }
 
+    /// 크기 한도를 넘어 묶던 것을 통째로 버린 횟수.
+    pub fn overflows(&self) -> u64 {
+        self.overflows
+    }
+
+    /// 지금 쥐고 있는 바이트 수.
+    pub fn buffered_bytes(&self) -> usize {
+        self.unit.len()
+    }
+
     /// 그림이 들어 있으면 지금까지 묶은 프레임을 돌려준다(데이터가 끊겼을 때).
     pub fn take(&mut self) -> Option<Vec<u8>> {
         if !self.has_picture {
@@ -155,6 +200,30 @@ impl AccessUnitAssembler {
         self.has_picture = false;
         Some(std::mem::take(&mut self.unit))
     }
+}
+
+/// 프레임에 기준 화면(IDR)이 들어 있는지. 기준 화면은 앞 프레임 없이도 디코딩된다.
+pub fn is_keyframe(unit: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = find_start_code(unit, from) {
+        from = at + START_CODE.len();
+        if unit.get(from).map(|b| b & 0x1f) == Some(5) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 프레임 여러 장이 한꺼번에 밀려 왔을 때, 몇 번째부터 디코딩하면 되는지.
+///
+/// 보여 줄 것은 맨 마지막 한 장뿐이다. 그 안에 기준 화면이 있으면 그 앞의 것들은
+/// 디코딩할 필요도 없으므로 마지막 기준 화면의 위치를 돌려준다. 기준 화면이 없으면
+/// 앞 프레임에 기대어 그려지므로 처음(0)부터 다 디코딩해야 한다.
+pub fn catch_up_start(units: &[Vec<u8>]) -> usize {
+    if units.len() < 2 {
+        return 0;
+    }
+    units.iter().rposition(|unit| is_keyframe(unit)).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -296,6 +365,66 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], [IDR, SLICE_REST].concat());
         assert_eq!(frames[1], [P_FRAME, SLICE_REST].concat());
+    }
+
+    #[test]
+    fn endless_nal_is_dropped_at_the_size_limit() {
+        let mut splitter = NalSplitter::new();
+        let mut out = Vec::new();
+        // 시작 코드 하나 뒤로 끝없이 이어지는 데이터(영상이 아닌 것을 받는 상황).
+        splitter.push(&[0, 0, 1, 0x65], &mut out);
+        let junk = vec![0xabu8; 64 * 1024];
+        let mut most = 0;
+        for _ in 0..(3 * MAX_NAL_BYTES / junk.len()) {
+            splitter.push(&junk, &mut out);
+            most = most.max(splitter.buffered_bytes());
+        }
+        assert!(out.is_empty());
+        assert!(most <= MAX_NAL_BYTES + junk.len(), "most = {most}");
+        // 한 번 버린 뒤로는 시작 코드를 다시 찾을 때까지 받는 족족 버리므로 더 쌓이지 않는다.
+        assert_eq!(splitter.overflows(), 1);
+        assert!(splitter.buffered_bytes() <= 2);
+        // 그 뒤에 정상 영상이 오면 다시 맞춘다.
+        splitter.push(&[IDR, P_FRAME].concat(), &mut out);
+        assert_eq!(out, vec![IDR.to_vec()]);
+    }
+
+    #[test]
+    fn frame_that_never_ends_is_dropped_at_the_size_limit() {
+        let mut assembler = AccessUnitAssembler::new();
+        // 그림도 아니고 프레임의 시작도 아닌 NAL(채움 데이터, 종류 12)만 계속 온다.
+        let mut filler = vec![0, 0, 1, 12];
+        filler.resize(1024 * 1024, 0xff);
+        let mut most = 0;
+        for _ in 0..30 {
+            assert!(assembler.push_nal(&filler).is_none());
+            most = most.max(assembler.buffered_bytes());
+        }
+        assert!(most <= MAX_UNIT_BYTES, "most = {most}");
+        assert!(assembler.overflows() >= 2, "overflows = {}", assembler.overflows());
+    }
+
+    #[test]
+    fn keyframe_is_recognised_inside_a_frame() {
+        assert!(is_keyframe(IDR));
+        assert!(is_keyframe(&[&SPS[1..], &PPS[1..], IDR].concat()));
+        assert!(!is_keyframe(P_FRAME));
+        assert!(!is_keyframe(&[&SPS[1..], P_FRAME].concat()));
+        assert!(!is_keyframe(&[]));
+    }
+
+    #[test]
+    fn backlog_is_decoded_from_the_last_keyframe() {
+        let p = P_FRAME.to_vec();
+        let key = [&SPS[1..], &PPS[1..], IDR].concat();
+        // 기준 화면이 없으면 처음부터 다 디코딩해야 한다.
+        assert_eq!(catch_up_start(&[p.clone(), p.clone(), p.clone()]), 0);
+        // 기준 화면이 있으면 그 앞은 건너뛴다. 여러 개면 마지막 것부터.
+        assert_eq!(catch_up_start(&[p.clone(), key.clone(), p.clone()]), 1);
+        assert_eq!(catch_up_start(&[key.clone(), p.clone(), key.clone(), p.clone()]), 2);
+        // 한 장뿐이면 따질 것이 없다.
+        assert_eq!(catch_up_start(std::slice::from_ref(&p)), 0);
+        assert_eq!(catch_up_start(&[]), 0);
     }
 
     #[test]

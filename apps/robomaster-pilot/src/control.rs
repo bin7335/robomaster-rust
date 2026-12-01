@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn keepalive_is_fast_enough_to_survive_one_lost_packet() {
-        assert!(KEEPALIVE_SECS * 2.0 < DEADMAN_SECS);
+        const { assert!(KEEPALIVE_SECS * 2.0 < DEADMAN_SECS) };
     }
 
     #[test]

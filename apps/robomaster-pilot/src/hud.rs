@@ -30,6 +30,12 @@ pub struct VideoHud<'a> {
     /// 화면에 깔 영상과 그 크기(픽셀). 첫 화면이 오기 전에는 없다.
     pub texture: Option<(TextureId, Vec2)>,
     pub connected: bool,
+    /// 연결이 안 되거나 끊긴 이유
+    pub reason: Option<&'a str>,
+    /// 지난 1초 동안 한꺼번에 도착한 프레임 수의 최댓값(2 이상이면 밀려서 온 것)
+    pub backlog: u32,
+    /// 화면에 올리지 않고 넘어간 프레임 수(누적)
+    pub not_shown: u64,
     /// 새 화면이 한동안 오지 않는 상태
     pub stalled: bool,
     pub fps: f32,
@@ -392,7 +398,11 @@ fn video_note(v: &VideoHud) -> (String, Color32) {
         return (problem.to_owned(), RED);
     }
     if !v.connected {
-        return (format!("영상 연결 중 · {}", v.addr), AMBER);
+        let text = match v.reason {
+            Some(reason) => format!("영상 연결 안 됨 · {} · {reason}", v.addr),
+            None => format!("영상 연결 중 · {}", v.addr),
+        };
+        return (text, AMBER);
     }
     let Some((_, size)) = v.texture.filter(|_| !v.stalled) else {
         return (format!("영상이 오지 않음 · {}", v.addr), AMBER);
@@ -402,10 +412,18 @@ fn video_note(v: &VideoHud) -> (String, Color32) {
         Some(ms) => ("전송→화면", ms),
         None => ("수신→화면", v.wait_ms),
     };
-    let text = format!(
+    let mut text = format!(
         "영상 {:.0}×{:.0} · {:.0} fps · 디코딩 {:.1} ms · {label} {ms:.0} ms",
         size.x, size.y, v.fps, v.decode_ms
     );
+    // 밀리거나 버려진 것을 숨기지 않는다. 0일 때는 글자를 늘리지 않는다.
+    if v.not_shown > 0 {
+        text += &format!(" · 버림 {}", v.not_shown);
+    }
+    if v.backlog >= 2 {
+        text += &format!(" · 밀림 {}장", v.backlog);
+        return (text, AMBER);
+    }
     (text, soft_white(220))
 }
 
@@ -708,4 +726,49 @@ fn draw_banner(painter: &Painter, full: Rect, d: &HudData) {
         color,
     );
     painter.rect_stroke(rect, 6.0, stroke(1.0, color), StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playing() -> VideoHud<'static> {
+        VideoHud {
+            addr: "192.168.2.1:40921",
+            texture: Some((TextureId::default(), vec2(1280.0, 720.0))),
+            connected: true,
+            reason: None,
+            backlog: 1,
+            not_shown: 0,
+            stalled: false,
+            fps: 30.0,
+            decode_ms: 5.0,
+            wait_ms: 8.0,
+            sent_to_screen_ms: None,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn smooth_video_shows_no_backlog_words() {
+        let (text, color) = video_note(&playing());
+        assert!(!text.contains("밀림") && !text.contains("버림"), "{text}");
+        assert_ne!(color, AMBER);
+    }
+
+    #[test]
+    fn backlog_and_dropped_frames_are_shown() {
+        let (text, color) = video_note(&VideoHud { backlog: 14, not_shown: 44, ..playing() });
+        assert!(text.contains("밀림 14장") && text.contains("버림 44"), "{text}");
+        assert_eq!(color, AMBER);
+    }
+
+    #[test]
+    fn connection_failure_shows_the_reason() {
+        let waiting = VideoHud { connected: false, ..playing() };
+        assert!(video_note(&waiting).0.starts_with("영상 연결 중"));
+        let failed = VideoHud { reason: Some("응답 없음"), ..waiting };
+        let (text, _) = video_note(&failed);
+        assert!(text.contains("192.168.2.1:40921") && text.contains("응답 없음"), "{text}");
+    }
 }
