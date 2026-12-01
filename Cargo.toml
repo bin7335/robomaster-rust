@@ -1,0 +1,24 @@
+[workspace]
+members = [
+    "crates/robomaster-core",
+    "crates/robomaster-bridge",
+    "apps/robomaster-battle",
+    "apps/robomaster-referee",
+    "apps/robomaster-pilot",
+    "apps/robomaster-fakecam",
+]
+resolver = "2"
+
+
+# 디스크 여유가 적어 디버그 정보를 줄인다.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

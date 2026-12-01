@@ -1,0 +1,9 @@
+[package]
+name = "robomaster-fakecam"
+version = "0.1.0"
+edition = "2021"
+description = "로봇 없이 영상 경로를 시험하기 위한 가짜 로봇 카메라"
+
+[dependencies]
+robomaster-core = { path = "../../crates/robomaster-core" }
+openh264 = "0.9.10"

@@ -1,0 +1,11 @@
+[package]
+name = "robomaster-pilot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+robomaster-core = { path = "../../crates/robomaster-core" }
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+openh264 = "0.9.10"
+bytemuck = "1.25.2"

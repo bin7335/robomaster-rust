@@ -1,0 +1,12 @@
+[package]
+name = "robomaster-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "기존 RoboMaster 앱의 unitybridge.dll을 Rust에서 불러 쓰는 계층"
+
+# 외부 의존성 없음. Windows 기본 함수만 직접 부른다.
+[dependencies]
+
+[[bin]]
+name = "robomaster-bridge-probe"
+path = "src/bin/probe.rs"
