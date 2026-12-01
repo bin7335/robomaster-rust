@@ -12,13 +12,17 @@
 //!
 //! - [`proto`]: 번호 체계와 순서. DLL 없이 시험할 수 있는 순수 로직.
 //! - [`keys`]: 조종·상태 키 번호표.
+//! - [`inbox`]: 받은 신호를 두는 칸(한도·최신 값 우선·영상 분리). 순수 로직.
 //! - [`UnityBridge`]: DLL을 불러 실제로 호출하는 부분(Windows 전용).
 
+pub mod inbox;
 pub mod keys;
 pub mod proto;
 
 #[cfg(windows)]
 mod ffi;
 
+pub use inbox::{BridgeEvent, FrameInfo, FrameStats, Payload, QueueStats};
+
 #[cfg(windows)]
-pub use ffi::{BridgeError, BridgeEvent, BridgeOptions, Payload, UnityBridge};
+pub use ffi::{BridgeError, BridgeOptions, BridgeStats, UnityBridge};

@@ -2,17 +2,22 @@
 //!
 //! DLL은 프로세스에 하나뿐인 전역 브리지를 만들고, 자기 스레드에서 콜백을 부른다.
 //! 그래서 [`UnityBridge`]도 프로세스에 하나만 만들 수 있고, 콜백은 데이터를 복사해
-//! 대기열에 넣기만 한다.
+//! 정해진 칸([`crate::inbox`])에 넣기만 한다.
 
-use crate::proto::{payload_kind, Command, EventCode, EventType, Outgoing, PayloadKind};
+use crate::inbox::{
+    lane, BridgeEvent, FrameInfo, FrameStats, Inbox, Incoming, Lane, LatestFrame, QueueStats,
+};
+use crate::proto::{
+    payload_kind, Command, EventCode, EventType, Outgoing, PayloadKind, NATIVE_WIFI_BSSID,
+    NATIVE_WIFI_SSID,
+};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// 기존 앱의 `UnityEventCallbackFunc(ulong e, IntPtr data, int length, ulong tag)`.
 type Callback = unsafe extern "C" fn(u64, *const c_void, i32, u64);
@@ -52,17 +57,55 @@ const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
 
 /// 기존 앱이 값 읽기에 쓰는 버퍼 크기(`MAX_AVAILABLE_VALUE_LENGTH`).
 const VALUE_BUFFER_LEN: usize = 2048;
-/// 콜백 대기열 크기. 넘치면 새 이벤트를 버리고 센다(받는 쪽이 멈춰도 메모리가 늘지 않게).
+/// 응답·상태 신호 대기줄 크기. 넘치면 옛것부터 버리고 센다(받는 쪽이 멈춰도 메모리가 늘지 않게).
 const QUEUE_LEN: usize = 1024;
+/// SDK 기록 대기줄 크기. 기록은 진단용이라 적게 둔다.
+const LOG_QUEUE_LEN: usize = 256;
 /// 읽는 법을 모르는 종류에서 복사할 최대 크기.
 const UNKNOWN_COPY_LIMIT: usize = 64 * 1024;
-/// 영상·음성 한 덩어리의 최대 크기(1280×720 RGBA보다 넉넉하게).
+/// 글자열에서 끝 표시(0)를 찾아 읽어 나가는 최대 길이.
+const TEXT_SCAN_LIMIT: usize = 64 * 1024;
+/// 영상 한 장의 최대 크기(1280×720 RGBA보다 넉넉하게).
 const BYTES_COPY_LIMIT: usize = 16 * 1024 * 1024;
 
+/// 응답·상태 신호와 SDK 기록을 두는 칸.
+struct Queues {
+    events: Inbox,
+    logs: Inbox,
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static SINK: Mutex<Option<SyncSender<BridgeEvent>>> = Mutex::new(None);
+static QUEUES: Mutex<Queues> =
+    Mutex::new(Queues { events: Inbox::new(QUEUE_LEN), logs: Inbox::new(LOG_QUEUE_LEN) });
+/// 응답·상태 신호가 들어오면 기다리는 쪽을 깨운다.
+static EVENT_ARRIVED: Condvar = Condvar::new();
+/// 영상은 크기가 커서 자물쇠를 따로 쓴다. 영상을 복사하는 동안 다른 신호가 기다리지 않는다.
+static VIDEO: Mutex<LatestFrame> = Mutex::new(LatestFrame::new());
 static SEEN: AtomicU64 = AtomicU64::new(0);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static AUDIO_IGNORED: AtomicU64 = AtomicU64::new(0);
+static TEXT_PAST_LENGTH: AtomicU64 = AtomicU64::new(0);
+static TEXT_WITHOUT_LENGTH: AtomicU64 = AtomicU64::new(0);
+
+/// 다른 스레드가 죽으면서 자물쇠를 쥐고 있었더라도 내용은 그대로 쓴다.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 받은 신호가 어떻게 처리됐는지. 버리거나 덮어쓴 것을 숨기지 않기 위한 숫자다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BridgeStats {
+    /// DLL이 콜백을 부른 횟수
+    pub callbacks: u64,
+    pub events: QueueStats,
+    pub logs: QueueStats,
+    pub video: FrameStats,
+    /// 복사하지 않고 넘긴 음성 덩어리 수
+    pub audio_ignored: u64,
+    /// 글자열이 DLL이 알려 준 길이보다 길게 이어진 횟수(길이의 뜻을 확인하기 위한 숫자)
+    pub text_past_length: u64,
+    /// 글자열인데 길이가 0 이하로 온 횟수
+    pub text_without_length: u64,
+}
 
 #[derive(Debug)]
 pub enum BridgeError {
@@ -98,24 +141,6 @@ impl fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
-/// DLL이 콜백으로 넘긴 데이터(복사본).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Payload {
-    None,
-    Text(String),
-    Number(i64),
-    Bytes(Vec<u8>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgeEvent {
-    pub code: EventCode,
-    pub tag: u64,
-    /// DLL이 알려 준 길이 그대로(글자열에서는 의미가 확인되지 않았다).
-    pub length: i32,
-    pub payload: Payload,
-}
-
 /// `CreateUnityBridge`에 넘기는 값.
 #[derive(Debug, Clone)]
 pub struct BridgeOptions {
@@ -148,9 +173,53 @@ struct Api {
 
 pub struct UnityBridge {
     api: Api,
-    events: Receiver<BridgeEvent>,
     value_buffer: Box<[u8; VALUE_BUFFER_LEN]>,
     started: bool,
+}
+
+/// 응답·상태 신호가 올 때까지 기다린다. 기다리는 동안 CPU를 쓰지 않는다.
+fn wait_for_event(timeout: Duration) -> Option<BridgeEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut queues = lock(&QUEUES);
+    loop {
+        if let Some(event) = queues.events.pop() {
+            return Some(event);
+        }
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        queues = EVENT_ARRIVED
+            .wait_timeout(queues, left)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
+}
+
+/// 자물쇠는 하나씩, 한 번씩만 잡는다(같은 자물쇠를 한 문장에서 두 번 잡으면 멈춘다).
+fn collect_stats() -> BridgeStats {
+    let (events, logs) = {
+        let queues = lock(&QUEUES);
+        (queues.events.stats(), queues.logs.stats())
+    };
+    BridgeStats {
+        callbacks: SEEN.load(Ordering::Relaxed),
+        events,
+        logs,
+        video: lock(&VIDEO).stats(),
+        audio_ignored: AUDIO_IGNORED.load(Ordering::Relaxed),
+        text_past_length: TEXT_PAST_LENGTH.load(Ordering::Relaxed),
+        text_without_length: TEXT_WITHOUT_LENGTH.load(Ordering::Relaxed),
+    }
+}
+
+/// 이전 브리지가 남긴 신호와 집계를 지운다.
+fn reset_received() {
+    let mut queues = lock(&QUEUES);
+    queues.events.reset();
+    queues.logs.reset();
+    drop(queues);
+    lock(&VIDEO).reset();
+    for counter in [&SEEN, &AUDIO_IGNORED, &TEXT_PAST_LENGTH, &TEXT_WITHOUT_LENGTH] {
+        counter.store(0, Ordering::Relaxed);
+    }
 }
 
 impl UnityBridge {
@@ -212,11 +281,22 @@ impl UnityBridge {
             }
         };
 
-        let (sender, events) = sync_channel(QUEUE_LEN);
-        if let Ok(mut sink) = SINK.lock() {
-            *sink = Some(sender);
-        }
-        Ok(Self { api, events, value_buffer: Box::new([0; VALUE_BUFFER_LEN]), started: false })
+        reset_received();
+        let bridge = Self { api, value_buffer: Box::new([0; VALUE_BUFFER_LEN]), started: false };
+        // 로봇 없이 받아 봐서 "지금 값"이라는 것이 확인된 신호만 처음부터 최신 값만 둔다.
+        bridge.keep_latest_only(EventCode::of(EventType::VideoTransferSpeed));
+        bridge.keep_latest_only(EventCode::new(EventType::NativeFunctions, NATIVE_WIFI_SSID));
+        bridge.keep_latest_only(EventCode::new(EventType::NativeFunctions, NATIVE_WIFI_BSSID));
+        Ok(bridge)
+    }
+
+    /// 이 번호의 신호는 최신 값만 있으면 된다고 알린다(각도·속도·배터리 같은 "지금 값").
+    /// 읽기 전에 같은 번호가 또 오면 줄을 늘리지 않고 값만 바꾼다.
+    ///
+    /// 피격·발사처럼 한 번 한 번이 의미 있는 신호에는 쓰지 않는다. 지정하지 않은 신호는
+    /// 합치지 않고 순서대로 둔다.
+    pub fn keep_latest_only(&self, code: EventCode) {
+        lock(&QUEUES).events.keep_latest_only(code);
     }
 
     /// 기존 앱의 `Init`과 같은 순서로 브리지를 켠다:
@@ -306,27 +386,30 @@ impl UnityBridge {
         }
     }
 
-    /// 쌓여 있는 이벤트 하나. 없으면 바로 `None`.
+    /// 쌓여 있는 응답·상태 신호 하나. 없으면 바로 `None`.
     pub fn try_event(&self) -> Option<BridgeEvent> {
-        self.events.try_recv().ok()
+        lock(&QUEUES).events.pop()
     }
 
-    /// 이벤트를 기다린다. 시간이 지나면 `None`.
+    /// 응답·상태 신호를 기다린다. 시간이 지나면 `None`.
     pub fn wait_event(&self, timeout: Duration) -> Option<BridgeEvent> {
-        match self.events.recv_timeout(timeout) {
-            Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
-        }
+        wait_for_event(timeout)
     }
 
-    /// DLL이 콜백을 부른 횟수.
-    pub fn callbacks_seen(&self) -> u64 {
-        SEEN.load(Ordering::Relaxed)
+    /// 쌓여 있는 SDK 기록 한 줄. 조종 흐름과 따로 읽는다.
+    pub fn try_log(&self) -> Option<BridgeEvent> {
+        lock(&QUEUES).logs.pop()
     }
 
-    /// 대기열이 차서 버린 이벤트 수.
-    pub fn events_dropped(&self) -> u64 {
-        DROPPED.load(Ordering::Relaxed)
+    /// 아직 가져가지 않은 가장 최근 영상 한 장을 `into`에 넘긴다(버퍼 맞바꿈).
+    /// 같은 `into`를 계속 넘기면 장면마다 메모리를 새로 잡지 않는다.
+    pub fn take_video(&self, into: &mut Vec<u8>) -> Option<FrameInfo> {
+        lock(&VIDEO).take(into)
+    }
+
+    /// 받은 신호가 어떻게 처리됐는지(쌓인 수, 덮어쓴 수, 버린 수).
+    pub fn stats(&self) -> BridgeStats {
+        collect_stats()
     }
 }
 
@@ -344,56 +427,215 @@ impl Drop for UnityBridge {
                 (self.api.destroy)();
             }
         }
-        if let Ok(mut sink) = SINK.lock() {
-            *sink = None;
-        }
+        // 콜백을 해제한 뒤이므로 더 들어오지 않는다. 남은 것은 다음 `load`가 지운다.
         ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
 /// 환경 변수 `ROBOMASTER_BRIDGE_TRACE`가 있으면 DLL 호출 단계를 바로바로 찍는다.
 /// DLL 안에서 죽었을 때 어느 호출이었는지 알기 위한 것이다.
-fn trace(step: &str) {
+fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("ROBOMASTER_BRIDGE_TRACE").is_some()) {
+    *ON.get_or_init(|| std::env::var_os("ROBOMASTER_BRIDGE_TRACE").is_some())
+}
+
+fn trace(step: &str) {
+    if trace_on() {
         eprintln!("  [bridge] {step}");
     }
 }
 
-/// DLL 스레드에서 불린다. 데이터를 복사해 대기열에 넣기만 하고 바로 돌아간다.
+/// DLL 스레드에서 불린다. 데이터를 정해진 칸에 복사해 넣기만 하고 바로 돌아간다.
 unsafe extern "C" fn on_event(code: u64, data: *const c_void, length: i32, tag: u64) {
-    SEEN.fetch_add(1, Ordering::Relaxed);
+    let seq = SEEN.fetch_add(1, Ordering::Relaxed);
     let code = EventCode(code);
-    trace(&format!("콜백 code={:#x} data={data:?} length={length} tag={tag:#x}", code.0));
-    let payload = read_payload(code, data, length, tag);
-    let Ok(sink) = SINK.lock() else { return };
-    if let Some(sender) = sink.as_ref() {
-        if let Err(TrySendError::Full(_)) =
-            sender.try_send(BridgeEvent { code, tag, length, payload })
-        {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+    // 추적을 켰을 때만 글자를 만든다(신호마다 메모리를 잡지 않는다).
+    if trace_on() {
+        eprintln!("  [bridge] 콜백 code={:#x} data={data:?} length={length} tag={tag:#x}", code.0);
+    }
+    match lane(code) {
+        Lane::Ignored => {
+            AUDIO_IGNORED.fetch_add(1, Ordering::Relaxed);
+        }
+        Lane::Video => {
+            if let Some(bytes) = view_bytes(data, length, BYTES_COPY_LIMIT) {
+                lock(&VIDEO).put(FrameInfo { seq, tag, length }, bytes);
+            }
+        }
+        Lane::Logs => {
+            let incoming = view_payload(code, data, length, tag);
+            lock(&QUEUES).logs.push(seq, code, tag, length, incoming);
+        }
+        Lane::Events => {
+            let incoming = view_payload(code, data, length, tag);
+            lock(&QUEUES).events.push(seq, code, tag, length, incoming);
+            EVENT_ARRIVED.notify_one();
         }
     }
 }
 
-/// SAFETY: `data`는 DLL이 콜백 동안 유효하다고 보장하는 주소여야 한다.
-unsafe fn read_payload(code: EventCode, data: *const c_void, length: i32, tag: u64) -> Payload {
-    if data.is_null() {
-        return Payload::None;
+/// SAFETY: `data`는 비어 있거나, DLL이 콜백 동안 `length`바이트가 유효하다고 보장하는 주소여야 한다.
+unsafe fn view_bytes<'a>(data: *const c_void, length: i32, limit: usize) -> Option<&'a [u8]> {
+    match usize::try_from(length) {
+        Ok(len) if len > 0 && !data.is_null() => {
+            Some(std::slice::from_raw_parts(data.cast::<u8>(), len.min(limit)))
+        }
+        _ => None,
     }
-    let copy = |limit: usize| match usize::try_from(length) {
+}
+
+/// 0으로 끝나는 글자열을 끝 표시 앞까지 본다.
+///
+/// 기존 앱은 길이를 쓰지 않고 끝 표시만 믿는다(`Marshal.PtrToStringAnsi(ptr)`). 길이가 글자 수를
+/// 뜻하는지는 로봇으로 확인하지 못했으므로 길이로 자르지 않는다. 대신 읽는 양에 한도를 두고,
+/// 길이와 어긋난 횟수를 세어 둔다(로봇을 켜면 이 숫자로 길이의 뜻을 확인할 수 있다).
+///
+/// SAFETY: `data`는 콜백 동안 유효한, 0으로 끝나는 글자열이어야 한다.
+unsafe fn view_text<'a>(data: *const u8, length: i32) -> &'a [u8] {
+    let mut end = 0;
+    while end < TEXT_SCAN_LIMIT && *data.add(end) != 0 {
+        end += 1;
+    }
+    match usize::try_from(length) {
         Ok(len) if len > 0 => {
-            Payload::Bytes(std::slice::from_raw_parts(data.cast::<u8>(), len.min(limit)).to_vec())
+            if end > len {
+                TEXT_PAST_LENGTH.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        _ => Payload::None,
-    };
+        _ => {
+            TEXT_WITHOUT_LENGTH.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    std::slice::from_raw_parts(data, end)
+}
+
+/// SAFETY: `data`는 DLL이 콜백 동안 유효하다고 보장하는 주소여야 한다.
+unsafe fn view_payload<'a>(
+    code: EventCode,
+    data: *const c_void,
+    length: i32,
+    tag: u64,
+) -> Incoming<'a> {
+    if data.is_null() {
+        return Incoming::None;
+    }
     match payload_kind(code, tag) {
-        PayloadKind::Text => {
-            Payload::Text(CStr::from_ptr(data.cast()).to_string_lossy().into_owned())
+        PayloadKind::Text => Incoming::Text(view_text(data.cast(), length)),
+        PayloadKind::Number => Incoming::Number(data.cast::<i64>().read_unaligned()),
+        PayloadKind::Bytes => {
+            view_bytes(data, length, BYTES_COPY_LIMIT).map_or(Incoming::None, Incoming::Bytes)
         }
-        PayloadKind::Number => Payload::Number(data.cast::<i64>().read_unaligned()),
-        PayloadKind::Bytes => copy(BYTES_COPY_LIMIT),
         // 읽는 법을 모르면 글자열로 단정하지 않고, 길이가 있을 때만 그만큼 복사한다.
-        PayloadKind::Unknown => copy(UNKNOWN_COPY_LIMIT),
+        PayloadKind::Unknown => {
+            view_bytes(data, length, UNKNOWN_COPY_LIMIT).map_or(Incoming::None, Incoming::Bytes)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::Payload;
+
+    /// 콜백과 전역 칸을 쓰는 시험은 한 번에 하나만 돈다.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn call(code: EventCode, data: &[u8], length: i32, tag: u64) {
+        let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr().cast() };
+        // SAFETY: 시험이 넘긴 버퍼는 호출 동안 살아 있고, 글자열은 0으로 끝난다.
+        unsafe { on_event(code.0, ptr, length, tag) };
+    }
+
+    fn fresh() -> MutexGuard<'static, ()> {
+        let guard = lock(&SERIAL);
+        reset_received();
+        guard
+    }
+
+    fn pop_event() -> Option<BridgeEvent> {
+        lock(&QUEUES).events.pop()
+    }
+
+    fn stats() -> BridgeStats {
+        collect_stats()
+    }
+
+    #[test]
+    fn video_and_logs_do_not_push_out_replies() {
+        let _serial = fresh();
+        let reply = EventCode::new(EventType::GetValue, 5);
+        call(reply, b"{\"Value\":1}\0", 0, 77);
+        // 영상 2000장과 기록 2000줄이 쏟아져도 응답은 그대로 남는다.
+        let frame = vec![3u8; 4096];
+        for _ in 0..2000 {
+            call(EventCode::of(EventType::VideoDataRecv), &frame, frame.len() as i32, 0);
+            call(EventCode::of(EventType::PrintLog), b"log line\0", 0, 0);
+        }
+        let got = stats();
+        assert_eq!(got.callbacks, 4001);
+        assert_eq!((got.events.waiting, got.events.dropped_oldest), (1, 0));
+        assert_eq!((got.logs.waiting, got.logs.dropped_oldest), (LOG_QUEUE_LEN, 2000 - 256));
+        assert_eq!(got.video, FrameStats { received: 2000, replaced: 1999, last_len: 4096 });
+
+        let event = pop_event().unwrap();
+        assert_eq!((event.seq, event.tag), (0, 77));
+        assert_eq!(event.payload, Payload::Text("{\"Value\":1}".into()));
+
+        let mut mine = Vec::new();
+        let info = lock(&VIDEO).take(&mut mine).unwrap();
+        assert_eq!((info.seq, mine.len()), (3999, 4096));
+    }
+
+    #[test]
+    fn audio_is_counted_but_not_copied() {
+        let _serial = fresh();
+        call(EventCode::of(EventType::AudioDataRecv), &[1, 2, 3, 4], 4, 0);
+        let got = stats();
+        assert_eq!(got.audio_ignored, 1);
+        assert_eq!((got.events.waiting, got.logs.waiting, got.video.received), (0, 0, 0));
+    }
+
+    #[test]
+    fn text_is_read_up_to_its_end_mark_and_length_mismatch_is_counted() {
+        let _serial = fresh();
+        let listen = EventCode::new(EventType::StartListening, 9);
+        call(listen, b"abc\0zzz", 3, 0); // 길이와 맞음
+        call(listen, b"abc\0", 4, 0); // 끝 표시까지 센 길이
+        call(listen, b"abcdef\0", 2, 0); // 길이보다 길게 이어짐
+        call(listen, b"abc\0", 0, 0); // 길이 없음
+        let texts: Vec<Payload> = std::iter::from_fn(pop_event).map(|e| e.payload).collect();
+        assert_eq!(
+            texts,
+            ["abc", "abc", "abcdef", "abc"].map(|t| Payload::Text(t.into())).to_vec()
+        );
+        let got = stats();
+        assert_eq!((got.text_past_length, got.text_without_length), (1, 1));
+    }
+
+    #[test]
+    fn number_and_missing_data_are_read_as_such() {
+        let _serial = fresh();
+        let speed = EventCode::of(EventType::VideoTransferSpeed);
+        call(speed, &42i64.to_le_bytes(), 8, 1 << 56);
+        call(EventCode::of(EventType::StartVideo), &[], 0, 0);
+        assert_eq!(pop_event().unwrap().payload, Payload::Number(42));
+        assert_eq!(pop_event().unwrap().payload, Payload::None);
+    }
+
+    #[test]
+    fn waiting_reader_gets_the_signal_and_times_out_when_none_comes() {
+        let _serial = fresh();
+        let started = Instant::now();
+        assert!(wait_for_event(Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(45));
+
+        let sender = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            call(EventCode::of(EventType::Connection), &[], 0, 0);
+        });
+        let started = Instant::now();
+        assert!(wait_for_event(Duration::from_secs(5)).is_some());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        sender.join().unwrap();
     }
 }

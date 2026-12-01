@@ -163,26 +163,46 @@ mod windows_main {
         let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
         let mut shown = 0u32;
         while let Some(left) = window.checked_sub(watch_started.elapsed()) {
-            let Some(event) = bridge.wait_event(left.min(Duration::from_millis(200))) else {
-                continue;
-            };
-            *counts.entry(event.code.raw_type()).or_default() += 1;
-            if shown < 60 {
-                println!("    +{:6.3}s {}", watch_started.elapsed().as_secs_f32(), describe(&event));
-                shown += 1;
+            let event = bridge.wait_event(left.min(Duration::from_millis(200)));
+            // SDK 기록은 따로 쌓인다. 신호를 기다린 김에 같이 비운다.
+            let logs = std::iter::from_fn(|| bridge.try_log());
+            for event in event.into_iter().chain(logs) {
+                *counts.entry(event.code.raw_type()).or_default() += 1;
+                if shown < 60 {
+                    let at = watch_started.elapsed().as_secs_f32();
+                    println!("    +{at:6.3}s {}", describe(&event));
+                    shown += 1;
+                }
             }
         }
         let idle = Usage::now();
         let watched = watch_started.elapsed().as_secs_f64();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         let cpu_one_core = (idle.cpu_secs - watch_usage.cpu_secs) / watched.max(1e-9) * 100.0;
+        let stats = bridge.stats();
         println!(
-            "[6] 지켜본 결과: 콜백 {}회 · 버림 {}개 · CPU 코어 하나의 {:.1}% (전체의 {:.2}%) · 메모리 {:.1} MB",
-            bridge.callbacks_seen(),
-            bridge.events_dropped(),
+            "[6] 지켜본 결과: 콜백 {}회 · CPU 코어 하나의 {:.1}% (전체의 {:.2}%) · 메모리 {:.1} MB",
+            stats.callbacks,
             cpu_one_core,
             cpu_one_core / cores,
             idle.memory_mb
+        );
+        println!(
+            "    신호: 가장 많이 쌓인 수 {} · 최신 값으로 덮어씀 {} · 꽉 차서 버림 {}",
+            stats.events.peak_waiting, stats.events.replaced, stats.events.dropped_oldest
+        );
+        println!(
+            "    기록: 가장 많이 쌓인 수 {} · 꽉 차서 버림 {}",
+            stats.logs.peak_waiting, stats.logs.dropped_oldest
+        );
+        // 영상 한 장의 크기가 늘 같으면 풀린 화면, 들쭉날쭉하면 압축된 조각이다(로봇으로 확인할 것).
+        println!(
+            "    영상: {}장 · 못 가져가 덮어씀 {} · 마지막 한 장 {}바이트 · 음성(복사 안 함) {}개",
+            stats.video.received, stats.video.replaced, stats.video.last_len, stats.audio_ignored
+        );
+        println!(
+            "    글자 신호: 알려 준 길이보다 긺 {} · 길이 없이 옴 {}",
+            stats.text_past_length, stats.text_without_length
         );
         for (raw_type, count) in &counts {
             println!("    종류 {}: {count}회", type_name(*raw_type));
@@ -217,7 +237,8 @@ mod windows_main {
         let sub = event.code.sub_type();
         let key = keys::by_value(sub).map_or(String::new(), |k| format!(" {}", k.name));
         let head = format!(
-            "{} 하위 {sub}{key} · 꼬리표 {:#x} · 길이 {}",
+            "#{} {} 하위 {sub}{key} · 꼬리표 {:#x} · 길이 {}",
+            event.seq,
             type_name(event.code.raw_type()),
             event.tag,
             event.length
