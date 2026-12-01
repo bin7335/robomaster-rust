@@ -85,6 +85,8 @@ pub trait RobotLink {
     fn name(&self) -> &str;
     fn status(&self) -> LinkStatus;
     /// 속도 목표값 갱신. 일정 시간 갱신이 끊기면 링크가 스스로 멈춰야 한다.
+    /// 값이 바뀔 때와 느린 생존 신호 때만 불린다(무선을 아끼려고 매 단계 부르지 않는다).
+    /// 링크는 받은 값을 다음 값이 올 때까지 유지한다.
     fn set_command(&mut self, cmd: DriveCommand);
     /// 발사 시도. 실제로 발사됐으면 true.
     fn fire(&mut self) -> bool;

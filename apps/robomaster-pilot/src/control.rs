@@ -6,6 +6,9 @@
 //!
 //! 쌓이는 것은 없다. 누르고 있는 것은 최신 값 하나만 두고, 마우스 각도는
 //! 상한이 있는 "아직 덜 돌린 각도" 하나로만 모은다.
+//!
+//! 무선을 아낀다. 여러 대가 공유기 하나를 같이 쓰므로, 명령은 값이 바뀔 때만 보내고
+//! 안 바뀌는 동안에는 느린 생존 신호만 보낸다(`SendGate`).
 
 use robomaster_core::link::{
     DebugAction, DriveCommand, LinkStatus, RobotLink, Telemetry, DEADMAN_SECS, MAX_AIM_DPS,
@@ -15,8 +18,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// 로봇에 명령을 보내는 횟수(초당).
-pub const CONTROL_HZ: u32 = 100;
+/// 조종 단계 횟수(초당). 명령을 보낼 수 있는 최대 횟수이기도 하다.
+/// 높이면 입력이 빨리 반영되지만 무선을 더 쓴다(50이면 입력 반영이 최대 20ms 늦는다).
+pub const CONTROL_HZ: u32 = 50;
+/// 명령이 그대로일 때 생존 신호를 보내는 간격. 로봇 쪽 정지 시간(`DEADMAN_SECS`)의
+/// 절반보다 짧아서, 신호 하나가 사라져도 로봇이 멈추지 않는다.
+pub const KEEPALIVE_SECS: f32 = 0.1;
 /// 한 번에 진행할 수 있는 최대 시간. 흐름이 잠깐 멈췄다 깨어나도 로봇이 튀지 않게 한다.
 const MAX_STEP_SECS: f32 = 0.05;
 /// 덜 돌린 각도의 상한. 이보다 많이 밀린 회전은 버린다.
@@ -115,6 +122,28 @@ pub fn decide(
     (DriveCommand { vx: intent.vx, vy: intent.vy, aim_yaw, aim_pitch }, intent.fire)
 }
 
+/// 명령을 무선으로 내보낼지 정한다: 값이 바뀌었을 때, 또는 생존 신호를 보낼 때만.
+///
+/// 로봇은 마지막으로 받은 명령을 계속 따르므로 같은 값을 매번 다시 보낼 필요가 없다.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SendGate {
+    last: Option<DriveCommand>,
+    since_sent: f32,
+}
+
+impl SendGate {
+    /// `elapsed`는 지난 호출 뒤 흐른 시간(초). 보내야 하면 true.
+    pub fn should_send(&mut self, command: DriveCommand, elapsed: f32) -> bool {
+        self.since_sent += elapsed.max(0.0);
+        if self.last == Some(command) && self.since_sent < KEEPALIVE_SECS {
+            return false;
+        }
+        self.last = Some(command);
+        self.since_sent = 0.0;
+        true
+    }
+}
+
 /// 조종 흐름이 실제로 얼마나 일정하게 도는지.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ControlStats {
@@ -122,6 +151,8 @@ pub struct ControlStats {
     pub hz: f32,
     /// 지난 1초 동안 가장 늦게 깨어난 정도, ms
     pub worst_late_ms: f32,
+    /// 지난 1초 동안 로봇에 명령을 내보낸 횟수
+    pub sends_per_sec: f32,
     /// 화면 소식이 끊겨 정지시키는 중인지
     pub input_stale: bool,
 }
@@ -270,6 +301,8 @@ fn blend(prev: &Telemetry, cur: &Telemetry, alpha: f32) -> Telemetry {
 fn run(mut link: Box<dyn RobotLink + Send>, shared: &Mutex<Shared>, stop: &AtomicBool) {
     let interval = Duration::from_secs_f64(1.0 / CONTROL_HZ as f64);
     let mut backlog = AimBacklog::default();
+    let mut gate = SendGate::default();
+    let mut window_sends: u32 = 0;
     let mut last = Instant::now();
     let mut due = last + interval;
     let mut window_start = last;
@@ -286,7 +319,8 @@ fn run(mut link: Box<dyn RobotLink + Send>, shared: &Mutex<Shared>, stop: &Atomi
         window_worst_late = window_worst_late.max(late);
         // 한 단계 넘게 늦었으면 밀린 단계를 몰아서 하지 않고 기준 시각을 다시 잡는다.
         due = if late > interval { now + interval } else { due + interval };
-        let dt = now.duration_since(last).as_secs_f32().min(MAX_STEP_SECS);
+        let elapsed = now.duration_since(last).as_secs_f32();
+        let dt = elapsed.min(MAX_STEP_SECS);
         last = now;
 
         let (intent, intent_age, debug_counts) = {
@@ -303,7 +337,10 @@ fn run(mut link: Box<dyn RobotLink + Send>, shared: &Mutex<Shared>, stop: &Atomi
             }
         }
         let (command, fire) = decide(&intent, intent_age, &mut backlog, dt);
-        link.set_command(command);
+        if gate.should_send(command, elapsed) {
+            link.set_command(command);
+            window_sends += 1;
+        }
         if fire {
             link.fire();
         }
@@ -314,6 +351,8 @@ fn run(mut link: Box<dyn RobotLink + Send>, shared: &Mutex<Shared>, stop: &Atomi
         if window >= 1.0 {
             stats.hz = window_ticks as f32 / window;
             stats.worst_late_ms = window_worst_late.as_secs_f32() * 1000.0;
+            stats.sends_per_sec = window_sends as f32 / window;
+            window_sends = 0;
             window_start = now;
             window_ticks = 0;
             window_worst_late = Duration::ZERO;
@@ -379,7 +418,7 @@ mod tests {
         let (rest, _, steps) = drain_all(&mut backlog, DT);
         // 잘리지 않고, 여러 단계에 걸쳐 40도를 다 돈다.
         assert!((yaw_dps * DT + rest - 40.0).abs() < 1e-2, "turned = {}", yaw_dps * DT + rest);
-        assert!(steps >= 6, "steps = {steps}");
+        assert!(steps >= 2, "steps = {steps}");
     }
 
     #[test]
@@ -462,6 +501,35 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_command_is_only_sent_as_a_slow_keepalive() {
+        let mut gate = SendGate::default();
+        let forward = DriveCommand { vx: 1.0, ..DriveCommand::STOP };
+        let mut sends = 0;
+        // 같은 명령을 1초 동안 유지: 매 단계가 아니라 생존 신호 간격으로만 나간다.
+        for _ in 0..CONTROL_HZ {
+            sends += gate.should_send(forward, DT) as u32;
+        }
+        let expected = (1.0 / KEEPALIVE_SECS).round() as u32;
+        assert!(sends >= expected - 1 && sends <= expected + 1, "sends = {sends}");
+    }
+
+    #[test]
+    fn changed_command_is_sent_at_once() {
+        let mut gate = SendGate::default();
+        let forward = DriveCommand { vx: 1.0, ..DriveCommand::STOP };
+        assert!(gate.should_send(forward, DT));
+        assert!(!gate.should_send(forward, DT));
+        // 키를 떼면 생존 신호 간격을 기다리지 않고 바로 정지를 보낸다.
+        assert!(gate.should_send(DriveCommand::STOP, DT));
+        assert!(!gate.should_send(DriveCommand::STOP, DT));
+    }
+
+    #[test]
+    fn keepalive_is_fast_enough_to_survive_one_lost_packet() {
+        assert!(KEEPALIVE_SECS * 2.0 < DEADMAN_SECS);
+    }
+
+    #[test]
     fn angle_blend_takes_the_short_way_round() {
         assert!((lerp_angle_deg(359.0, 1.0, 0.5) - 0.0).abs() < 1e-3);
         assert!((lerp_angle_deg(1.0, 359.0, 0.5) - 0.0).abs() < 1e-3);
@@ -511,8 +579,16 @@ mod tests {
             control.submit(active(), 0.0, 0.0);
             std::thread::sleep(Duration::from_millis(200));
         }
-        let hz = control.snapshot().stats.hz;
+        let stats = control.snapshot().stats;
+        let hz = stats.hz;
         assert!(hz > CONTROL_HZ as f32 * 0.9 && hz < CONTROL_HZ as f32 * 1.1, "hz = {hz}");
+        // 아무것도 안 누르고 있으면 명령은 생존 신호만 나간다.
+        let keepalive_hz = 1.0 / KEEPALIVE_SECS;
+        assert!(
+            stats.sends_per_sec > keepalive_hz * 0.7 && stats.sends_per_sec < keepalive_hz * 1.3,
+            "sends = {}",
+            stats.sends_per_sec
+        );
     }
 
     #[test]

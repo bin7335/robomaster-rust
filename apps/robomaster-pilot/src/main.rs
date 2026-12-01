@@ -521,8 +521,11 @@ impl eframe::App for PilotApp {
         if self.frame_no % 120 == 0 && std::env::var_os("PILOT_INFO").is_some() {
             println!("frame={} fps={:.1} work_ms={:.3}", self.frame_no, self.fps, self.work_ms);
             println!(
-                "control hz={:.1} worst_late_ms={:.2} input_stale={}",
-                robot.stats.hz, robot.stats.worst_late_ms, robot.stats.input_stale
+                "control hz={:.1} sends_per_sec={:.1} worst_late_ms={:.2} input_stale={}",
+                robot.stats.hz,
+                robot.stats.sends_per_sec,
+                robot.stats.worst_late_ms,
+                robot.stats.input_stale
             );
             if let Some(video) = &self.video {
                 println!("{}", video.stats_line());
