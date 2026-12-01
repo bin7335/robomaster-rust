@@ -1,6 +1,6 @@
 //! 키·마우스 상태를 목표값으로 바꾼다. 화면과 분리해 단위 테스트한다.
 
-use robomaster_core::link::{DriveCommand, MAX_AIM_DPS};
+use crate::control::Intent;
 
 /// 지금 눌려 있는 입력. 떼면 false가 되고, 그 프레임부터 로봇이 멈춘다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,18 +47,11 @@ fn axis(positive: bool, negative: bool) -> f32 {
     (positive as i8 - negative as i8) as f32
 }
 
-/// `active`가 false면(창 비활성 등) 어떤 입력이 있어도 정지한다.
-/// 마우스 이동량은 이번 프레임 시간 `dt`로 나눠 회전 속도로 바꾼다.
-pub fn map_input(
-    keys: &KeyState,
-    mouse: MouseDelta,
-    dt: f32,
-    profile: &SpeedProfile,
-    deg_per_px: f32,
-    active: bool,
-) -> DriveCommand {
+/// 키 상태를 "지금 누르고 있는 것"으로 바꾼다.
+/// `active`가 false면(창 비활성 등) 어떤 키가 눌려 있어도 정지한다.
+pub fn map_keys(keys: &KeyState, profile: &SpeedProfile, active: bool) -> Intent {
     if !active {
-        return DriveCommand::STOP;
+        return Intent::default();
     }
 
     let mut fwd = axis(keys.forward, keys.back);
@@ -69,21 +62,23 @@ pub fn map_input(
         side *= std::f32::consts::FRAC_1_SQRT_2;
     }
 
-    let (mouse_yaw, mouse_pitch) = if dt > 0.0 {
-        // 마우스를 위로 올리면 dy가 음수이고, 조준은 위로 가야 한다.
-        (mouse.dx * deg_per_px / dt, -mouse.dy * deg_per_px / dt)
-    } else {
-        (0.0, 0.0)
-    };
-
-    DriveCommand {
+    Intent {
+        active: true,
         vx: fwd * profile.move_mps,
         vy: side * profile.move_mps,
-        aim_yaw: (mouse_yaw + axis(keys.aim_right, keys.aim_left) * profile.aim_key_dps)
-            .clamp(-MAX_AIM_DPS, MAX_AIM_DPS),
-        aim_pitch: (mouse_pitch + axis(keys.aim_up, keys.aim_down) * profile.aim_key_dps)
-            .clamp(-MAX_AIM_DPS, MAX_AIM_DPS),
+        key_aim_yaw: axis(keys.aim_right, keys.aim_left) * profile.aim_key_dps,
+        key_aim_pitch: axis(keys.aim_up, keys.aim_down) * profile.aim_key_dps,
+        fire: keys.fire,
     }
+}
+
+/// 마우스 이동량(픽셀)을 돌릴 각도(도)로 바꾼다. (오른쪽 +, 위 +)
+///
+/// 프레임 시간으로 나눠 속도로 만들지 않는다. 그러면 프레임이 짧은 순간에
+/// 속도 한계에 걸려 움직인 만큼이 잘린다. 각도 그대로 조종 흐름에 넘긴다.
+pub fn mouse_degrees(mouse: MouseDelta, deg_per_px: f32) -> (f32, f32) {
+    // 마우스를 위로 올리면 dy가 음수이고, 조준은 위로 가야 한다.
+    (mouse.dx * deg_per_px, -mouse.dy * deg_per_px)
 }
 
 #[cfg(test)]
@@ -92,78 +87,79 @@ mod tests {
 
     const P: SpeedProfile = SPEED_PROFILES[1];
     const SENS: f32 = 0.1;
-    const DT: f32 = 1.0 / 60.0;
-    const NO_MOUSE: MouseDelta = MouseDelta { dx: 0.0, dy: 0.0 };
 
-    fn keys_only(keys: KeyState) -> DriveCommand {
-        map_input(&keys, NO_MOUSE, DT, &P, SENS, true)
+    fn held(keys: KeyState) -> Intent {
+        map_keys(&keys, &P, true)
+    }
+
+    fn is_stop(intent: &Intent) -> bool {
+        (intent.vx, intent.vy, intent.key_aim_yaw, intent.key_aim_pitch) == (0.0, 0.0, 0.0, 0.0)
+            && !intent.fire
     }
 
     #[test]
     fn no_input_means_stop() {
-        assert!(keys_only(KeyState::default()).is_stop());
+        let intent = held(KeyState::default());
+        assert!(intent.active);
+        assert!(is_stop(&intent));
     }
 
     #[test]
     fn wasd_moves_without_turning() {
-        let cmd = keys_only(KeyState { forward: true, ..Default::default() });
-        assert_eq!(cmd.vx, P.move_mps);
-        assert_eq!((cmd.vy, cmd.aim_yaw, cmd.aim_pitch), (0.0, 0.0, 0.0));
+        let intent = held(KeyState { forward: true, ..Default::default() });
+        assert_eq!(intent.vx, P.move_mps);
+        assert_eq!((intent.vy, intent.key_aim_yaw, intent.key_aim_pitch), (0.0, 0.0, 0.0));
 
-        let cmd = keys_only(KeyState { left: true, ..Default::default() });
-        assert_eq!(cmd.vy, -P.move_mps);
-        assert_eq!(cmd.aim_yaw, 0.0);
+        let intent = held(KeyState { left: true, ..Default::default() });
+        assert_eq!(intent.vy, -P.move_mps);
+        assert_eq!(intent.key_aim_yaw, 0.0);
     }
 
     #[test]
     fn opposite_keys_cancel() {
         let keys = KeyState { forward: true, back: true, left: true, right: true, ..Default::default() };
-        assert!(keys_only(keys).is_stop());
+        assert!(is_stop(&held(keys)));
     }
 
     #[test]
     fn diagonal_is_not_faster_than_straight() {
-        let cmd = keys_only(KeyState { forward: true, right: true, ..Default::default() });
-        let speed = (cmd.vx * cmd.vx + cmd.vy * cmd.vy).sqrt();
+        let intent = held(KeyState { forward: true, right: true, ..Default::default() });
+        let speed = (intent.vx * intent.vx + intent.vy * intent.vy).sqrt();
         assert!((speed - P.move_mps).abs() < 1e-5, "speed = {}", speed);
     }
 
     #[test]
-    fn mouse_moves_the_aim() {
-        // 오른쪽으로 10픽셀, 위로 5픽셀
-        let mouse = MouseDelta { dx: 10.0, dy: -5.0 };
-        let cmd = map_input(&KeyState::default(), mouse, DT, &P, SENS, true);
-        // 한 프레임 동안 돌아가는 각도 = 픽셀 × 감도
-        assert!((cmd.aim_yaw * DT - 1.0).abs() < 1e-4, "yaw = {}", cmd.aim_yaw);
-        assert!((cmd.aim_pitch * DT - 0.5).abs() < 1e-4, "pitch = {}", cmd.aim_pitch);
-        assert_eq!((cmd.vx, cmd.vy), (0.0, 0.0));
-    }
-
-    #[test]
-    fn fast_flick_is_limited_to_gimbal_speed() {
-        let mouse = MouseDelta { dx: 5000.0, dy: 0.0 };
-        let cmd = map_input(&KeyState::default(), mouse, DT, &P, SENS, true);
-        assert_eq!(cmd.aim_yaw, MAX_AIM_DPS);
-    }
-
-    #[test]
     fn arrow_keys_aim_as_fallback() {
-        let cmd = keys_only(KeyState { aim_up: true, aim_left: true, ..Default::default() });
-        assert_eq!(cmd.aim_pitch, P.aim_key_dps);
-        assert_eq!(cmd.aim_yaw, -P.aim_key_dps);
+        let intent = held(KeyState { aim_up: true, aim_left: true, ..Default::default() });
+        assert_eq!(intent.key_aim_pitch, P.aim_key_dps);
+        assert_eq!(intent.key_aim_yaw, -P.aim_key_dps);
+    }
+
+    #[test]
+    fn fire_button_is_passed_on() {
+        assert!(held(KeyState { fire: true, ..Default::default() }).fire);
     }
 
     #[test]
     fn inactive_window_stops_everything() {
-        let keys = KeyState { forward: true, aim_up: true, ..Default::default() };
-        let mouse = MouseDelta { dx: 30.0, dy: 30.0 };
-        assert!(map_input(&keys, mouse, DT, &P, SENS, false).is_stop());
+        let keys = KeyState { forward: true, aim_up: true, fire: true, ..Default::default() };
+        let intent = map_keys(&keys, &P, false);
+        assert!(!intent.active);
+        assert!(is_stop(&intent));
     }
 
     #[test]
-    fn zero_frame_time_does_not_blow_up() {
-        let mouse = MouseDelta { dx: 30.0, dy: 30.0 };
-        let cmd = map_input(&KeyState::default(), mouse, 0.0, &P, SENS, true);
-        assert_eq!((cmd.aim_yaw, cmd.aim_pitch), (0.0, 0.0));
+    fn mouse_pixels_become_degrees() {
+        // 오른쪽으로 10픽셀, 위로 5픽셀
+        let (yaw, pitch) = mouse_degrees(MouseDelta { dx: 10.0, dy: -5.0 }, SENS);
+        assert!((yaw - 1.0).abs() < 1e-5, "yaw = {yaw}");
+        assert!((pitch - 0.5).abs() < 1e-5, "pitch = {pitch}");
+    }
+
+    #[test]
+    fn fast_flick_keeps_its_full_angle() {
+        // 예전에는 여기서 속도 한계로 잘렸다. 이제는 각도 그대로 넘어간다.
+        let (yaw, _) = mouse_degrees(MouseDelta { dx: 5000.0, dy: 0.0 }, SENS);
+        assert!((yaw - 500.0).abs() < 1e-3, "yaw = {yaw}");
     }
 }

@@ -4,7 +4,7 @@
 //! 이 트레이트의 구현체로 갈아 끼운다. `SimLink`는 로봇 없이 화면과 입력을
 //! 확인하기 위한 가상 로봇이다.
 
-/// 조작 화면이 매 프레임 보내는 목표값. 마지막 값이 유효하다.
+/// 조종 흐름이 일정 간격으로 보내는 목표값. 마지막 값이 유효하다.
 ///
 /// 짐벌 주도 방식: 조종자는 보는 방향(조준)만 움직이고, 섀시는 그 방향을
 /// 스스로 따라간다. 이동은 섀시가 아니라 보는 방향 기준이다.
@@ -88,7 +88,7 @@ pub trait RobotLink {
     fn set_command(&mut self, cmd: DriveCommand);
     /// 발사 시도. 실제로 발사됐으면 true.
     fn fire(&mut self) -> bool;
-    /// 화면 프레임마다 호출. dt는 초.
+    /// 조종 흐름이 일정 간격으로 호출. dt는 지난 호출 뒤 흐른 시간(초).
     fn tick(&mut self, dt: f32);
     fn telemetry(&self) -> Telemetry;
     fn debug_action(&mut self, _action: DebugAction) {}

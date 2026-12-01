@@ -10,15 +10,17 @@
 //!   환경 변수 PILOT_INFO를 주면 그래픽 장치와 fps를 콘솔에 찍는다.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod control;
 mod hud;
 mod input;
 mod video;
 
 use eframe::egui;
 use input::{
-    map_input, KeyState, MouseDelta, DEFAULT_SENSITIVITY_INDEX, SENSITIVITIES, SPEED_PROFILES,
+    map_keys, mouse_degrees, KeyState, MouseDelta, DEFAULT_SENSITIVITY_INDEX, SENSITIVITIES,
+    SPEED_PROFILES,
 };
-use robomaster_core::link::{DebugAction, RobotLink, SimLink};
+use robomaster_core::link::{DebugAction, SimLink};
 use robomaster_core::teststamp;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -258,7 +260,10 @@ impl VideoView {
 
 struct PilotApp {
     opts: Options,
-    link: Box<dyn RobotLink>,
+    /// 로봇 명령은 화면과 따로 도는 조종 흐름이 보낸다.
+    control: control::ControlLoop,
+    /// 발사 섬광을 띄우려고 기억해 두는, 마지막으로 본 발사 횟수
+    shots_seen: u32,
     video: Option<VideoView>,
     screenshot_requested: bool,
     profile_index: usize,
@@ -280,7 +285,8 @@ impl PilotApp {
             video: VideoView::start(&opts, ctx),
             screenshot_requested: false,
             opts,
-            link: Box::new(SimLink::new()),
+            control: control::ControlLoop::spawn(Box::new(SimLink::new())),
+            shots_seen: 0,
             profile_index: 1,
             sensitivity_index: DEFAULT_SENSITIVITY_INDEX,
             mouse_captured: false,
@@ -377,13 +383,13 @@ impl PilotApp {
             self.sensitivity_index = (self.sensitivity_index + 1).min(SENSITIVITIES.len() - 1);
         }
         if hit {
-            self.link.debug_action(DebugAction::Hit);
+            self.control.debug_action(DebugAction::Hit);
         }
         if repair {
-            self.link.debug_action(DebugAction::Repair);
+            self.control.debug_action(DebugAction::Repair);
         }
         if reset {
-            self.link.debug_action(DebugAction::ResetPose);
+            self.control.debug_action(DebugAction::ResetPose);
         }
     }
 
@@ -462,13 +468,16 @@ impl eframe::App for PilotApp {
         let profile = SPEED_PROFILES[self.profile_index];
         let sensitivity = SENSITIVITIES[self.sensitivity_index];
 
-        self.link
-            .set_command(map_input(&keys, mouse, dt, &profile, sensitivity, focused));
-        if keys.fire && focused && self.link.fire() {
+        // 화면은 누르고 있는 것과 마우스로 돌린 각도만 넘긴다. 명령을 보내는 것은 조종 흐름이다.
+        let (aim_yaw, aim_pitch) = mouse_degrees(mouse, sensitivity);
+        self.control
+            .submit(map_keys(&keys, &profile, focused), aim_yaw, aim_pitch);
+        let robot = self.control.snapshot();
+        self.flash_left = (self.flash_left - dt).max(0.0);
+        if robot.telemetry.shots_fired != self.shots_seen {
+            self.shots_seen = robot.telemetry.shots_fired;
             self.flash_left = FLASH_SECS;
         }
-        self.link.tick(dt);
-        self.flash_left = (self.flash_left - dt).max(0.0);
 
         if let Some(video) = &mut self.video {
             video.poll(ctx);
@@ -476,9 +485,9 @@ impl eframe::App for PilotApp {
 
         let data = hud::HudData {
             video: self.video.as_ref().map(VideoView::hud),
-            link_name: self.link.name(),
-            status: self.link.status(),
-            telemetry: self.link.telemetry(),
+            link_name: self.control.name(),
+            status: robot.status,
+            telemetry: robot.telemetry,
             keys: if focused { keys } else { KeyState::default() },
             profile,
             profile_index: self.profile_index,
@@ -511,6 +520,10 @@ impl eframe::App for PilotApp {
         self.frame_no += 1;
         if self.frame_no % 120 == 0 && std::env::var_os("PILOT_INFO").is_some() {
             println!("frame={} fps={:.1} work_ms={:.3}", self.frame_no, self.fps, self.work_ms);
+            println!(
+                "control hz={:.1} worst_late_ms={:.2} input_stale={}",
+                robot.stats.hz, robot.stats.worst_late_ms, robot.stats.input_stale
+            );
             if let Some(video) = &self.video {
                 println!("{}", video.stats_line());
             }
