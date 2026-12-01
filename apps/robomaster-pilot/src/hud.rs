@@ -5,20 +5,11 @@
 
 use crate::input::{KeyState, SpeedProfile, SENSITIVITIES};
 use eframe::egui::{
-    pos2, vec2, Align2, Color32, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke,
+    pos2, vec2, Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke,
     StrokeKind, TextureId, Vec2,
 };
 use robomaster_core::link::{LinkStatus, Telemetry, ARENA_SIZE_M};
-
-pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x11);
-/// `main.rs`가 등록하는 굵은 글꼴 이름.
-pub const BOLD_FAMILY: &str = "bold";
-
-const WHITE: Color32 = Color32::from_rgb(0xf2, 0xf4, 0xf7);
-const ACCENT: Color32 = Color32::from_rgb(0x3d, 0xdb, 0xd9);
-const RED: Color32 = Color32::from_rgb(0xff, 0x46, 0x55);
-const AMBER: Color32 = Color32::from_rgb(0xf5, 0xb8, 0x3d);
-const GREEN: Color32 = Color32::from_rgb(0x3e, 0xcf, 0x8e);
+use robomaster_ui::{bold, font, shade, soft_white, stroke, ACCENT, AMBER, BG, GREEN, RED, WHITE};
 
 const MARGIN: f32 = 18.0;
 const CAP: f32 = 38.0;
@@ -63,26 +54,6 @@ pub struct HudData<'a> {
     pub firing_flash: bool,
     pub fps: f32,
     pub work_ms: f32,
-}
-
-fn stroke(width: f32, color: Color32) -> Stroke {
-    Stroke::new(width, color)
-}
-
-fn font(size: f32) -> FontId {
-    FontId::proportional(size)
-}
-
-fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(BOLD_FAMILY.into()))
-}
-
-fn shade(alpha: u8) -> Color32 {
-    Color32::from_black_alpha(alpha)
-}
-
-fn soft_white(alpha: u8) -> Color32 {
-    Color32::from_white_alpha(alpha)
 }
 
 pub fn draw(painter: &Painter, full: Rect, d: &HudData) {

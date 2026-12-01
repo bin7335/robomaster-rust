@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 robomaster-core = { path = "../../crates/robomaster-core" }
+robomaster-ui = { path = "../../crates/robomaster-ui" }
 eframe = "0.31"
 image = { version = "0.25", default-features = false, features = ["png"] }
 openh264 = "0.9.10"

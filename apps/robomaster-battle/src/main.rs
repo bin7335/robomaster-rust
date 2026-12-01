@@ -1,6 +1,6 @@
 use robomaster_core::battle::{MarkerId, Team};
 use robomaster_core::network::RobotClient;
-use robomaster_core::protocol::RobotTelemetryReport;
+use robomaster_core::protocol::{RobotReport, REFEREE_PORT};
 use robomaster_core::qr::{build_dji_qr_string, render_terminal_qr};
 use robomaster_core::video::{spawn_fpv_viewer, FpvViewerProcess};
 use std::env;
@@ -46,12 +46,22 @@ async fn main() {
         .map(|s| s.as_str())
         .collect();
 
-    let robot_id: u8 = non_flag_args.get(0).and_then(|s| s.parse().ok()).unwrap_or(1);
+    // 번호를 잘못 넣으면 말없이 1번이 되지 않게, 알리고 끝낸다.
+    let robot_id: u8 = match non_flag_args.first().map(|s| s.parse()) {
+        None => 1,
+        Some(Ok(id)) => id,
+        Some(Err(_)) => {
+            eprintln!("로봇 번호는 1-8 사이 숫자여야 합니다(1-4 빨강, 5-8 파랑).");
+            return;
+        }
+    };
     let robot_ip = non_flag_args.get(1).copied().unwrap_or("sim");
     let referee_ip = non_flag_args.get(2).copied().unwrap_or("127.0.0.1");
 
-    // 4v4 format: 1..=4 Red, 5..=8 Blue
-    let team = if robot_id <= 4 { Team::Red } else { Team::Blue };
+    let Some(team) = Team::of_robot(robot_id) else {
+        eprintln!("로봇 번호는 1-8이어야 합니다(1-4 빨강, 5-8 파랑): {robot_id}");
+        return;
+    };
 
     println!(">>> Configuration:");
     println!("    * Unit:    Robot #{} ({:?} Team)", robot_id, team);
@@ -63,7 +73,7 @@ async fn main() {
             robot_ip
         }
     );
-    println!("    * Referee:  {}:40925 (UDP Telemetry)", referee_ip);
+    println!("    * Referee:  {}:{} (UDP, 바뀔 때 + 1초에 한 번)", referee_ip, REFEREE_PORT);
     println!("    * FPV Video: {}", if enable_video_auto { "Auto-Start Active" } else { "Standby (Type 'video' to start)" });
 
     // Internal telemetry state
@@ -102,11 +112,11 @@ async fn main() {
         }
     }
 
-    // Spawn 20Hz Telemetry Reporter to Central Referee Server (port 40925)
+    // 심판에게 보내는 보고. 같은 공유기를 여러 대가 쓰므로 값이 바뀔 때와 1초에 한 번만 보낸다.
     let tx_socket = UdpSocket::bind("0.0.0.0:0")
         .await
         .expect("Failed to bind UDP sender");
-    let referee_addr = format!("{}:40925", referee_ip);
+    let referee_addr = format!("{}:{}", referee_ip, REFEREE_PORT);
 
     let rep_hp = hp.clone();
     let rep_alive = is_alive.clone();
@@ -114,33 +124,36 @@ async fn main() {
     let rep_client = maybe_client.clone();
 
     tokio::spawn(async move {
+        let mut last_sent: Option<(RobotReport, std::time::Instant)> = None;
+        // 바뀐 값은 한 번 잃어버려도 되게 다음 차례에 한 번 더 보낸다.
+        let mut repeat_due = false;
         loop {
-            sleep(Duration::from_millis(50)).await; // 20Hz broadcast
+            sleep(Duration::from_millis(50)).await;
 
-            let (cur_hp, cur_alive, cur_m) = if let Some(ref client) = rep_client {
-                let rep = client.get_telemetry_report().await;
-                (rep.hp, rep.is_alive, rep.current_marker)
+            let report = if let Some(ref client) = rep_client {
+                client.get_telemetry_report().await
             } else {
-                (
-                    rep_hp.load(Ordering::SeqCst),
-                    rep_alive.load(Ordering::SeqCst),
-                    *rep_marker.lock().await,
-                )
+                let alive = rep_alive.load(Ordering::SeqCst);
+                RobotReport {
+                    robot_id,
+                    hp: if alive { rep_hp.load(Ordering::SeqCst) } else { 0 },
+                    max_hp: 100,
+                    marker: *rep_marker.lock().await,
+                    kills: 0,
+                    damage_dealt: 0,
+                }
             };
 
-            let report = RobotTelemetryReport {
-                robot_id,
-                team,
-                hp: cur_hp,
-                max_hp: 100,
-                is_alive: cur_alive,
-                current_marker: cur_m,
-                last_hit_armor: None,
-            };
-
+            let changed = last_sent.is_none_or(|(sent, _)| sent != report);
+            let keepalive = last_sent.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(1));
+            if !(changed || repeat_due || keepalive) {
+                continue;
+            }
+            repeat_due = changed;
             if let Ok(bytes) = serde_json::to_vec(&report) {
                 let _ = tx_socket.send_to(&bytes, &referee_addr).await;
             }
+            last_sent = Some((report, std::time::Instant::now()));
         }
     });
 

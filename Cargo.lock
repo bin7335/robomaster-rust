@@ -2571,16 +2571,25 @@ dependencies = [
  "image",
  "openh264",
  "robomaster-core",
+ "robomaster-ui",
 ]
 
 [[package]]
 name = "robomaster-referee"
 version = "0.1.0"
 dependencies = [
+ "eframe",
+ "image",
  "robomaster-core",
- "serde",
+ "robomaster-ui",
  "serde_json",
- "tokio",
+]
+
+[[package]]
+name = "robomaster-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

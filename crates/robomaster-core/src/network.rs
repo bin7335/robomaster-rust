@@ -1,5 +1,5 @@
 use crate::battle::{MarkerId, Team};
-use crate::protocol::RobotTelemetryReport;
+use crate::protocol::RobotReport;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -73,7 +73,8 @@ pub struct RobotClient {
 
 impl RobotClient {
     pub async fn connect(robot_ip: &str, robot_id: u8) -> Result<Self, String> {
-        let team = if robot_id <= 4 { Team::Red } else { Team::Blue };
+        let team = Team::of_robot(robot_id)
+            .ok_or_else(|| format!("로봇 번호는 1-8이어야 합니다: {robot_id}"))?;
 
         let socket = UdpSocket::bind("0.0.0.0:0")
             .await
@@ -263,21 +264,12 @@ impl RobotClient {
         self.send_command(RobotCommand::FireInfrared).await
     }
 
-    pub async fn get_telemetry_report(&self) -> RobotTelemetryReport {
-        let hp = self.state.hp.load(Ordering::SeqCst);
+    pub async fn get_telemetry_report(&self) -> RobotReport {
         let is_alive = self.state.is_alive.load(Ordering::SeqCst);
-        let current_marker = *self.state.current_marker.lock().await;
-        let last_hit_armor = *self.state.last_hit_armor.lock().await;
-
-        RobotTelemetryReport {
-            robot_id: self.robot_id,
-            team: self.team,
-            hp,
-            max_hp: 100,
-            is_alive,
-            current_marker,
-            last_hit_armor,
-        }
+        let hp = if is_alive { self.state.hp.load(Ordering::SeqCst) } else { 0 };
+        let marker = *self.state.current_marker.lock().await;
+        // 누가 쓰러뜨렸는지는 아직 알 방법이 없어 처치·피해는 비워 둔다.
+        RobotReport { robot_id: self.robot_id, hp, max_hp: 100, marker, kills: 0, damage_dealt: 0 }
     }
 
     /// Activate low-latency H.264 video stream from RoboMaster S1

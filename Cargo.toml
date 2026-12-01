@@ -2,6 +2,7 @@
 members = [
     "crates/robomaster-core",
     "crates/robomaster-bridge",
+    "crates/robomaster-ui",
     "apps/robomaster-battle",
     "apps/robomaster-referee",
     "apps/robomaster-pilot",

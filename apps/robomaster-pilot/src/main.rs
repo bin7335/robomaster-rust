@@ -71,7 +71,7 @@ fn main() -> eframe::Result {
         "RoboMaster Pilot",
         native,
         Box::new(|cc| {
-            setup_fonts(&cc.egui_ctx);
+            robomaster_ui::setup_fonts(&cc.egui_ctx);
             if std::env::var_os("PILOT_INFO").is_some() {
                 if let Some(gl) = &cc.gl {
                     use eframe::glow::HasContext;
@@ -87,41 +87,6 @@ fn main() -> eframe::Result {
             Ok(Box::new(PilotApp::new(opts, &cc.egui_ctx)))
         }),
     )
-}
-
-/// egui 기본 폰트에는 한글이 없어서 Windows의 맑은 고딕을 읽어 쓴다.
-fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    match std::fs::read("C:/Windows/Fonts/malgun.ttf") {
-        Ok(bytes) => {
-            fonts
-                .font_data
-                .insert("malgun".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "malgun".to_owned());
-        }
-        Err(_) => eprintln!("맑은 고딕을 찾지 못해 한글이 깨질 수 있습니다."),
-    }
-
-    // 굵은 글꼴 묶음은 HUD가 항상 쓰므로, 굵은 파일이 없어도 반드시 등록한다.
-    let mut bold = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/malgunbd.ttf") {
-        fonts
-            .font_data
-            .insert("malgun-bold".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-        bold.insert(0, "malgun-bold".to_owned());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name(hud::BOLD_FAMILY.into()), bold);
-    ctx.set_fonts(fonts);
 }
 
 /// 시험용 가짜 카메라 프로세스. 앱을 닫으면 같이 끝낸다.
@@ -531,7 +496,7 @@ impl eframe::App for PilotApp {
             work_ms: self.work_ms,
         };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(hud::BG))
+            .frame(egui::Frame::new().fill(robomaster_ui::BG))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 hud::draw(&ui.painter_at(rect), rect, &data);
