@@ -2,3 +2,4 @@
 *.h264
 *.png
 *.csv
+!docs/images/*.png
