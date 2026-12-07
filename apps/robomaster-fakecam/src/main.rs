@@ -4,9 +4,10 @@
 //! 실제 로봇은 압축을 로봇 안에서 하므로, 여기서도 PC에 부담을 주지 않도록 시작할 때
 //! 2초 분량을 미리 압축해 두고 반복해서 보낸다. 프레임마다 지연 측정용 "찍은 시각"이 붙는다.
 //!
-//! 사용법: robomaster-fakecam [--port 40921] [--once] [--replay <파일.h264>] [--hiccup <ms>]
+//! 사용법: robomaster-fakecam [--port 40921] [--once] [--replay <파일.h264>] [--image <파일.ppm>] [--hiccup <ms>]
 //!   --once    시청자 한 명이 끊으면 종료한다(조작 앱이 직접 띄울 때 사용).
 //!   --replay  시험용 무늬 대신 받아 둔 H.264 파일을 반복해서 보낸다.
+//!   --image   시험용 무늬 대신 정지 사진(1280×720 이진 PPM)을 영상처럼 보낸다. 화면 사진 찍기용.
 //!   --hiccup  약 5.7초마다 이 시간만큼 멈췄다가 밀린 프레임을 한꺼번에 보낸다(무선 끊김 흉내).
 
 use openh264::encoder::{
@@ -34,6 +35,7 @@ fn main() {
     let mut port = DEFAULT_PORT;
     let mut once = false;
     let mut replay = None;
+    let mut image = None;
     let mut hiccup = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -41,6 +43,7 @@ fn main() {
             "--port" => port = args.next().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT),
             "--once" => once = true,
             "--replay" => replay = args.next(),
+            "--image" => image = args.next(),
             "--hiccup" => {
                 hiccup = args.next().and_then(|ms| ms.parse().ok()).map(Duration::from_millis)
             }
@@ -55,9 +58,13 @@ fn main() {
     };
 
     let prepared = Instant::now();
-    let frames = match &replay {
-        Some(path) => load_frames(path),
-        None => encode_test_pattern(),
+    let frames = match (&replay, &image) {
+        (Some(path), _) => load_frames(path),
+        (None, Some(path)) => load_ppm(path).and_then(|rgb| encode_frames(|buf, _| buf.copy_from_slice(&rgb))),
+        (None, None) => {
+            let scene = Scene::new();
+            encode_frames(|buf, frame_no| scene.render(buf, frame_no))
+        }
     }
     .unwrap_or_else(|e| fail(&e));
     let bytes: usize = frames.iter().map(Vec::len).sum();
@@ -134,8 +141,35 @@ fn load_frames(path: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(frames)
 }
 
-/// 시험용 무늬 2초 분량을 미리 압축한다. 첫 프레임이 완전한 화면(IDR)이라 반복해도 깨지지 않는다.
-fn encode_test_pattern() -> Result<Vec<Vec<u8>>, String> {
+/// 1280×720 이진 PPM(P6, 최대값 255)을 RGB 바이트로 읽는다.
+fn load_ppm(path: &str) -> Result<Vec<u8>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // 머리글: "P6" 너비 높이 최대값, 공백으로 구분, 마지막 공백 한 글자 뒤부터 픽셀.
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 && at < data.len() {
+        while at < data.len() && data[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while at < data.len() && !data[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        fields.push(String::from_utf8_lossy(&data[start..at]).into_owned());
+    }
+    let expected = ["P6".to_string(), WIDTH.to_string(), HEIGHT.to_string(), "255".to_string()];
+    if fields != expected {
+        return Err(format!("{path}: {WIDTH}×{HEIGHT} 이진 PPM(P6, 255)이 아닙니다: {fields:?}"));
+    }
+    let pixels = data.get(at + 1..).unwrap_or_default();
+    if pixels.len() != WIDTH * HEIGHT * 3 {
+        return Err(format!("{path}: 픽셀 데이터 크기가 맞지 않습니다 ({}바이트)", pixels.len()));
+    }
+    Ok(pixels.to_vec())
+}
+
+/// 그림 2초 분량을 미리 압축한다. 첫 프레임이 완전한 화면(IDR)이라 반복해도 깨지지 않는다.
+fn encode_frames(mut draw: impl FnMut(&mut [u8], u32)) -> Result<Vec<Vec<u8>>, String> {
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(4_000_000))
         .max_frame_rate(FrameRate::from_hz(FPS as f32))
@@ -145,12 +179,11 @@ fn encode_test_pattern() -> Result<Vec<Vec<u8>>, String> {
     let mut encoder =
         Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| e.to_string())?;
 
-    let scene = Scene::new();
     let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
     let mut yuv = YUVBuffer::new(WIDTH, HEIGHT);
     let mut frames = Vec::with_capacity(LOOP_FRAMES as usize);
     for frame_no in 0..LOOP_FRAMES {
-        scene.render(&mut rgb, frame_no);
+        draw(&mut rgb, frame_no);
         yuv.read_rgb8(RgbSliceU8::new(&rgb, (WIDTH, HEIGHT)));
         let bits = encoder.encode(&yuv).map_err(|e| e.to_string())?;
         frames.push(bits.to_vec());

@@ -6,7 +6,7 @@ DJI RoboMaster S1을 위한 **가볍고 끊기지 않는 Rust 조작 앱**과 �
 
 ![조종 앱: 카메라 영상 위에 HUD를 겹친 화면](docs/images/pilot-video.png)
 
-> 가짜 카메라의 시험 화면 위에 HUD를 띄운 모습입니다. 실제 로봇에서는 이 자리에 로봇 카메라 영상이 나옵니다.
+> 실제 앱 화면입니다. 배경은 로봇 카메라 시점을 흉내 낸 AI 생성 사진으로, 가짜 카메라(`robomaster-fakecam --image`)가 H.264 영상으로 보내고 앱이 디코딩해 그 위에 HUD를 겹쳤습니다.
 
 ## 특징
 
@@ -53,6 +53,10 @@ cargo build --release
 ```powershell
 # 가상 로봇 + 가짜 카메라 영상으로 조종 앱 시험
 target\release\robomaster-pilot.exe --video-test
+
+# 정지 사진(1280×720 PPM)을 영상처럼 보내 화면 확인
+targeteleaseobomaster-fakecam.exe --once --image photo.ppm
+targeteleaseobomaster-pilot.exe --video 127.0.0.1:40921
 
 # 실제 영상 주소 지정
 target\release\robomaster-pilot.exe --video 192.168.2.1:40921
